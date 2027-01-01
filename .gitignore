@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 运行时状态与个人配置（含账号 Cookie 等，请勿提交）
+netease_dl.json
+layout.json
+*.log
+error.log
+
+# 打包产物
+build/
+dist/
+*.spec
+_internal/
+
+# 系统
+Thumbs.db
+.DS_Store
