@@ -4,8 +4,7 @@
 
 ![Version](https://img.shields.io/badge/version-v1.0.0-e63946)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Python](https://img.shields.io/badge/Python-3.x-3776ab)
-![Built with](https://img.shields.io/badge/built%20with-NiceGUI%20%2B%20ffmpeg-orange)
+![License](https://img.shields.io/badge/license-MIT-green)
 ![AI](https://img.shields.io/badge/%F0%9F%A4%96-AI%20%E6%B7%B1%E5%BA%A6%E5%8F%82%E4%B8%8E%E5%BC%80%E5%8F%91-8a2be2)
 
 ---
@@ -21,36 +20,11 @@
 
 ## 快速开始
 
-**你可以通过以下两种方式之一使用本项目：**
-
-### 方式一：直接下载安装（推荐普通用户）
-
 1. 前往 [**Releases**](../../releases) 页面，下载最新版本的 `MP3Manager_Setup.zip`。
 2. 解压压缩包，运行里面的安装程序。
 3. 安装完成后从开始菜单或桌面启动即可，**无需安装 Python**。
 
 > 内置 `ffmpeg.exe`，安装程序已自动配好，开箱即用。
-
-### 方式二：从源码运行（开发者）
-
-1. **克隆项目**
-
-   ```bash
-   git clone https://github.com/LQuooooo/Music-Manager.git
-   cd Music-Manager
-   ```
-
-2. **安装依赖**
-
-   ```bash
-   pip install nicegui pillow pywebview pywin32 send2trash fastapi
-   ```
-
-3. **运行程序**
-
-   ```bash
-   python app.py
-   ```
 
 ## 功能特性
 
@@ -60,35 +34,6 @@
 - **🛠 音频工具箱** — 格式转换、静音剪切、按秒/百分比截取、变速（可保持音高）、音量增益与归一化；批量处理与波形可视化编辑双模式；**视频转 AMV**（160×112 · 10fps，实测可在老式 MP4 播放器上播放）
 - **🌐 在线音乐** — 网易云搜索、扫码登录、下载队列与命名模板（仅限账号有权访问的内容）；ccMixter 开放授权（CC）音乐下载；音频直链下载
 - **🎨 界面定制** — Notion 风格布局，浅色/深色/跟随系统主题，多套调色盘 + 自选主题色，字号与布局均可调
-
-## 打包分发
-
-使用 PyInstaller 打包为单目录 exe，配合精简 nicegui 运行时可将体积压缩至 ~63MB（不含 ffmpeg）：
-
-```bash
-python -m PyInstaller --name MusicManager --windowed app.py
-```
-
-## 技术栈
-
-| 组件 | 说明 |
-|---|---|
-| [NiceGUI 4.1](https://nicegui.io) + Quasar | 界面框架，StyleKit 定制主题 |
-| pywebview | 轻量原生窗口，双击到可见 < 2 秒 |
-| ffmpeg | 格式转换 / 音频编辑 / AMV 编码 |
-| Pillow | 封面标准化、播放页氛围背景 |
-| PyInstaller | 打包分发 |
-
-<details>
-<summary>🔧 开发调试开关</summary>
-
-| 环境变量 | 用途 |
-|---|---|
-| `MP3_WIN_TRACE=<file>` | 输出启动时间线日志 |
-| `MP3_WIN_DEBUG_PORT=<port>` | 开启 WebView2 远程调试端口 |
-| `MP3_BUILD_DEPS=1` | 打包前预导入依赖检查 |
-
-</details>
 
 ## 版本日志
 
