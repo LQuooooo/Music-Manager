@@ -287,11 +287,9 @@ def download_file(url, dest_dir, filename=None, referer=None, timeout=120, progr
                     ext = '.bin'
             target = unique_dest(dest_dir, base + ext)
             tmp = target + f'.part-{os.getpid()}'
-            total = resp.headers.get('Content-Length')
-            try:
-                total = int(total) if total else 0
-            except ValueError:
-                total = 0
+            length = (resp.headers.get('Content-Length') or '').strip()
+            expected_size = int(length) if re.fullmatch(r'[0-9]+', length) else None
+            total = expected_size or 0
             done, last_cb = 0, 0
             with open(tmp, 'wb') as f:
                 while True:
@@ -306,8 +304,11 @@ def download_file(url, dest_dir, filename=None, referer=None, timeout=120, progr
                             progress(done, total)
                         except Exception:
                             pass
-        if not os.path.exists(tmp) or os.path.getsize(tmp) <= 0:
+        actual_size = os.path.getsize(tmp)
+        if not actual_size:
             raise DownloadError('下载结果为空文件')
+        if expected_size is not None and actual_size != expected_size:
+            raise DownloadError(f'下载大小不符：期望 {expected_size} 字节，实际 {actual_size} 字节')
         os.replace(tmp, target)
         return target
     except DownloadError:

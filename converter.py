@@ -63,8 +63,6 @@ def find_ffmpeg():
         os.path.join(base, 'bin', 'ffmpeg.exe'),
         os.path.join(here, 'ffmpeg.exe'),
         os.path.join(here, 'tools', 'ffmpeg.exe'),
-        r'H:\App\MP3 MANAGER\ffmpeg.exe',
-        r'H:\WorkBuddy\ffmpeg\ffmpeg.exe',
         shutil.which('ffmpeg') or '',
     ]
     for c in candidates:

@@ -534,13 +534,14 @@ def scan_flags(path):
         has_uslt, has_cover = False, False
         try:
             with open(path, 'rb') as f:
-                head = f.read(262144)
-            if head.startswith(b'ID3'):
-                tag_size = ((head[6] & 0x7f) << 21) | ((head[7] & 0x7f) << 14) | \
-                           ((head[8] & 0x7f) << 7) | (head[9] & 0x7f)
-                region = head[10:10 + min(tag_size, len(head) - 10)]
-                has_cover = b'APIC' in region
-                has_uslt = b'USLT' in region
+                # 截断的 ID3 头没有完整的长度字段，仍然保留外置歌词的检测结果。
+                head = f.read(10)
+                if len(head) == 10 and head.startswith(b'ID3'):
+                    tag_size = ((head[6] & 0x7f) << 21) | ((head[7] & 0x7f) << 14) | \
+                               ((head[8] & 0x7f) << 7) | (head[9] & 0x7f)
+                    region = f.read(min(tag_size, 256 * 1024))
+                    has_cover = b'APIC' in region
+                    has_uslt = b'USLT' in region
         except OSError:
             pass
         return (has_lrc or has_uslt, has_cover)

@@ -7,6 +7,7 @@ venv/
 
 # 运行时状态与个人配置（含账号 Cookie 等，请勿提交）
 netease_dl.json
+config_location.txt
 layout.json
 *.log
 error.log

@@ -2,7 +2,7 @@
 
 一个面向本地音乐收藏的 Windows 桌面管理工具，集成了**音乐库整理、歌词封面批量补全、格式转换、视频转 AMV、在线搜歌**等功能。
 
-![Version](https://img.shields.io/badge/version-v1.0.0-e63946)
+![Version](https://img.shields.io/badge/version-v1.0.1-e63946)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![AI](https://img.shields.io/badge/%F0%9F%A4%96-AI%20%E6%B7%B1%E5%BA%A6%E5%8F%82%E4%B8%8E%E5%BC%80%E5%8F%91-8a2be2)
@@ -20,8 +20,8 @@
 
 ## 快速开始
 
-1. 前往 [**Releases**](../../releases) 页面，下载最新版本的 `MP3Manager_Setup.zip`。
-2. 解压压缩包，运行里面的安装程序。
+1. 前往 [**Releases**](../../releases) 页面，下载最新版本的安装包 `MusicManager-1.0.1-Setup-x64.msi`。
+2. 运行安装程序，按向导完成安装。
 3. 安装完成后从开始菜单或桌面启动即可，**无需安装 Python**。
 
 > 内置 `ffmpeg.exe`，安装程序已自动配好，开箱即用。
@@ -36,6 +36,13 @@
 - **🎨 界面定制** — Notion 风格布局，浅色/深色/跟随系统主题，多套调色盘 + 自选主题色，字号与布局均可调
 
 ## 版本日志
+
+**v1.0.1 - 2027.01.03 修复与优化**
+
+- 修复批量改名时歌词错配、切换曲库后误移动或复制同名文件、拖拽排序影响其他文件夹名称、纯数字歌名丢失扩展名等问题
+- 修复保存设置失败时布局丢失、ID3 标签头不完整时漏掉外置歌词、下载不完整文件被标记为成功等问题
+- 一次扫描收集歌曲与目录信息，刷新时复用未变化歌曲的歌词和封面标记，加快大曲库重复刷新
+- 详情见 [Release v1.0.1](../../releases/tag/v1.0.1)
 
 **v1.0.0 - 2027.01.01 初始版本**
 

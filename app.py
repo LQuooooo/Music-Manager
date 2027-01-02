@@ -9,11 +9,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import urllib.parse
 import urllib.request
+import uuid
 from multiprocessing import freeze_support
 from PIL import Image  # noqa: F402  封面标准化（此前缺失，相关功能会静默失败）
 import win32clipboard  # noqa: F402  复制封面到系统剪贴板
@@ -71,7 +73,7 @@ from nicegui import app as ng_app, ui, events, run
 
 import audio_tags
 
-DEFAULT_MUSIC_DIR = r"H:\test"
+DEFAULT_MUSIC_DIR = os.path.join(os.path.expanduser('~'), 'Music')
 DEFAULT_LAYOUT = {
     'sidebar': 15, 'split': 50, 'cover_size': 192, 'compact': False,
     'font_scale': 100, 'theme': 'light', 'accent': '#e63946',
@@ -87,7 +89,7 @@ READ_DEPTH_OPTIONS = [(0, '全部层级'), (1, '仅 1 层'), (2, '仅 2 层'), (
 READ_SORT_OPTIONS = [('name', '文件名（自然排序）'), ('mtime', '修改时间（最新在前）'), ('size', '文件大小（最大在前）')]
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
 CONFIG_POINTER = os.path.join(APP_DIR, 'config_location.txt')
-APP_VERSION = '2027.01.01'
+APP_VERSION = 'v1.0.1'
 ERROR_LOG_FILE = os.path.join(APP_DIR, 'error.log')
 
 
@@ -133,7 +135,8 @@ def copy_text_to_clipboard(text, message='已复制到剪贴板'):
 def resolve_config_dir():
     try:
         if os.path.isfile(CONFIG_POINTER):
-            d = open(CONFIG_POINTER, encoding='utf-8').read().strip()
+            with open(CONFIG_POINTER, encoding='utf-8') as f:
+                d = f.read().strip()
             if d and os.path.isdir(d):
                 return d
     except Exception:
@@ -228,6 +231,8 @@ _state_layout = load_layout()
 state = {
     'folder_path': _state_layout.get('default_music_dir') or DEFAULT_MUSIC_DIR,
     'mp3_files': [],
+    'mp3_folders': {},
+    'media_signatures': {},
     'selected_file': None,
     'checked_files': set(),
     'auto_renumber': True,
@@ -238,12 +243,35 @@ state = {
     **_state_layout,
 }
 
+def _atomic_write_text(path, text):
+    """先关闭同目录临时文件，再原子替换，避免中断时截断原配置。"""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile('w', dir=os.path.dirname(path), encoding='utf-8',
+                                         delete=False, suffix='.tmp') as f:
+            temp_path = f.name
+            f.write(text)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError as ex:
+                log_error(f'清理临时配置失败 {temp_path}: {ex}')
+
+def _write_layout(path, config_dir):
+    data = {k: state[k] for k in DEFAULT_LAYOUT}
+    data['config_dir'] = config_dir
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False))
+
 def save_layout():
     try:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump({k: state[k] for k in DEFAULT_LAYOUT}, f, ensure_ascii=False)
-    except Exception:
-        pass
+        _write_layout(CONFIG_FILE, CONFIG_DIR)
+        return True
+    except (OSError, TypeError, ValueError) as ex:
+        log_error(f'保存设置失败 {CONFIG_FILE}: {ex}')
+        ui.notify(f'设置未能保存：{ex}', type='negative')
+        return False
 
 def sync_palette_state(palette_id=None, custom_color=None, custom_mode=None):
     """切换调色盘 / 自选颜色时同步 state 里的 palette / theme / accent / custom_*。"""
@@ -405,33 +433,16 @@ def on_view_change(e):
         pass
 
 def direct_subdirs():
-    """当前目录下的直接子文件夹名（有音频的 + 真实存在的空文件夹）。"""
+    """目录快照包含空目录，遵循和音频扫描相同的层级与隐藏文件设置。"""
     if not browsing_folders():
         return []
-    d = state.get('current_dir') or ''
-    prefix = d + '/' if d else ''
-    found = set()
-    for f in state['mp3_files']:
-        rd = rel_dir_of(f)
-        if not rd.startswith(prefix):
-            continue
-        rest = rd[len(prefix):]
-        if rest:
-            found.add(rest.split('/', 1)[0])
-    # 空文件夹也显示（扫真实子目录）
-    base = os.path.join(state['folder_path'], d) if d else state['folder_path']
-    try:
-        with os.scandir(base) as it:
-            for e in it:
-                if e.is_dir() and not (state.get('read_ignore_hidden', True) and e.name.startswith('.')):
-                    found.add(e.name)
-    except OSError:
-        pass
-    return sorted(found, key=natural_sort_key)
+    current = state['current_dir']
+    return sorted((rel_base_of(d) for d in state['mp3_folders'] if rel_dir_of(d) == current),
+                  key=natural_sort_key)
+
 
 def dir_song_count(dir_rel):
-    prefix = dir_rel + '/' if dir_rel else ''
-    return sum(1 for f in state['mp3_files'] if not prefix or f.startswith(prefix))
+    return state['mp3_folders'].get(dir_rel, 0) if dir_rel else len(state['mp3_files'])
 
 def set_current_dir(dir_rel):
     """点开 / 返回目录：更新当前目录并刷新列表与播放器队列。"""
@@ -443,92 +454,80 @@ def set_current_dir(dir_rel):
         pass
 
 def _scan_mp3_rels(base):
-    """按读取选项扫描文件夹下的音频文件（mp3/flac/m4a/wav/ogg/opus/aiff/wma/ape/wv/aac），
-    返回相对路径列表（'/' 分隔，可含子文件夹）。"""
-    if not base or not os.path.isdir(base):
-        return []
-    recursive = bool(state.get('read_subfolders', True))
-    depth_limit = int(state.get('read_depth') or 0)  # 0 表示全部层级
-    ignore_hidden = bool(state.get('read_ignore_hidden', True))
-    rels = []
-    if not recursive:
+    """一次遍历收集歌曲、空目录、各目录曲目数及缓存校验信息。"""
+    recursive = state.get('read_subfolders', True)
+    depth_limit = state.get('read_depth') or 0
+    ignore_hidden = state.get('read_ignore_hidden', True)
+    pending = [('', 0)] if base else []
+    signatures, counts = {}, {}
+    while pending:
+        rel_dir, depth = pending.pop()
+        counts[rel_dir] = 0
+        lyrics, tracks = set(), []
         try:
-            with os.scandir(base) as it:
-                for e in it:
-                    name = e.name
-                    if not audio_tags.is_library_audio(name) or name.startswith(TEMP_PREFIX):
-                        continue
+            with os.scandir(os.path.join(base, rel_dir)) as entries:
+                for entry in entries:
+                    name = entry.name
                     if ignore_hidden and name.startswith('.'):
                         continue
-                    if e.is_file():
-                        rels.append(name)
-        except OSError:
-            pass
-        return rels
-    for root, dirs, files in os.walk(base, topdown=True, onerror=lambda _e: None):
-        rel_root = os.path.relpath(root, base)
-        level = 0 if rel_root == '.' else rel_root.count(os.sep) + 1
-        if ignore_hidden:
-            dirs[:] = [d for d in dirs if not d.startswith('.')]
-        else:
-            dirs[:] = list(dirs)
-        if depth_limit and level >= depth_limit:
-            dirs[:] = []  # 到达层级上限，不再进入更深的目录
-        if ignore_hidden:
-            files = [f for f in files if not f.startswith('.')]
-        for name in files:
-            if not audio_tags.is_library_audio(name) or name.startswith(TEMP_PREFIX):
-                continue
-            rels.append(name if rel_root == '.' else rel_root.replace(os.sep, '/') + '/' + name)
-    return rels
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if hasattr(entry, 'is_junction') and entry.is_junction():
+                                continue  # Windows 目录联接可能指回上级。
+                            if recursive and (not depth_limit or depth < depth_limit):
+                                pending.append((join_rel(rel_dir, name), depth + 1))
+                        elif name.lower().endswith('.lrc') and entry.is_file():
+                            lyrics.add(os.path.normcase(name[:-4]))
+                        elif (not name.startswith(TEMP_PREFIX) and audio_tags.is_library_audio(name)
+                              and entry.is_file()):
+                            tracks.append((name, entry.stat()))
+                    except OSError as ex:
+                        log_error(f'无法读取曲库条目 {entry.path}: {ex}')
+        except OSError as ex:
+            log_error(f'无法扫描曲库目录 {os.path.join(base, rel_dir)}: {ex}')
+        counts[rel_dir] = len(tracks)
+        for name, stat in tracks:
+            stem = os.path.normcase(os.path.splitext(name)[0])
+            signatures[join_rel(rel_dir, name)] = (stat.st_mtime_ns, stat.st_size, stem in lyrics)
 
-def _sort_rels(base, rels, mode):
+    # 父目录一定先于子目录插入，逆序累加即可免去每张文件夹卡片遍历全库。
+    for rel_dir in reversed(counts):
+        if rel_dir:
+            counts[rel_dir_of(rel_dir)] += counts[rel_dir]
+    counts.pop('', None)
+    return signatures, counts
+
+
+def _sort_rels(rels, mode, signatures):
     if mode == 'name':
         return sorted(rels, key=natural_sort_key)
-    def stat_val(rel):
-        try:
-            st = os.stat(os.path.join(base, rel))
-            return st.st_mtime if mode == 'mtime' else st.st_size
-        except OSError:
-            return 0
-    return sorted(rels, key=lambda r: (-stat_val(r), natural_sort_key(r)))
+    index = 0 if mode == 'mtime' else 1
+    return sorted(rels, key=lambda r: (-signatures[r][index], natural_sort_key(r)))
+
 
 def load_mp3_files(keep_current_order=False):
     path = state['folder_path']
-    files = _scan_mp3_rels(path)
+    signatures, counts = _scan_mp3_rels(path)
     sort_mode = state.get('read_sort') or 'name'
     if keep_current_order and state['mp3_files']:
-        existing = set(files)
-        ordered = [f for f in state['mp3_files'] if f in existing]
+        ordered = [f for f in state['mp3_files'] if f in signatures]
         known = set(ordered)
-        ordered += _sort_rels(path, [f for f in files if f not in known], sort_mode)
-        state['mp3_files'] = ordered
+        ordered += _sort_rels((f for f in signatures if f not in known), sort_mode, signatures)
     else:
-        state['mp3_files'] = _sort_rels(path, files, sort_mode)
-    real_dirs = set()
-    recursive = bool(state.get('read_subfolders', True))
-    if recursive:
-        for root, dirs, _files in os.walk(path, onerror=lambda _e: None):
-            rel_root = os.path.relpath(root, path)
-            if rel_root != '.':
-                real_dirs.add(rel_root.replace(os.sep, '/'))
-            if state.get('read_ignore_hidden', True):
-                dirs[:] = [x for x in dirs if not x.startswith('.')]
-    else:
-        try:
-            with os.scandir(path) as it:
-                for e in it:
-                    if e.is_dir() and not (state.get('read_ignore_hidden', True) and e.name.startswith('.')):
-                        real_dirs.add(e.name)
-        except OSError:
-            pass
-    state['mp3_folders'] = sorted(real_dirs | {rel_dir_of(f) for f in state['mp3_files'] if rel_dir_of(f)})
-    if state.get('current_dir') and state['current_dir'] not in state['mp3_folders']:
+        ordered = _sort_rels(signatures, sort_mode, signatures)
+    if path != state['folder_path']:
+        return  # 后台扫描期间已切换曲库，丢弃旧结果。
+    previous = state['media_signatures']
+    state['media_flags'] = {k: v for k, v in state['media_flags'].items()
+                            if k in signatures and previous.get(k) == signatures[k]}
+    state['media_signatures'] = signatures
+    state['mp3_files'] = ordered
+    state['mp3_folders'] = counts
+    if state['current_dir'] not in counts:
         state['current_dir'] = ''
-    state['media_flags'] = {k: v for k, v in state['media_flags'].items() if k in state['mp3_files']}
-    if state['selected_file'] not in state['mp3_files']:
+    if state['selected_file'] not in signatures:
         state['selected_file'] = None
-    state['checked_files'] = {f for f in state['checked_files'] if f in state['mp3_files']}
+    state['checked_files'].intersection_update(signatures)
 
 def scan_media_flags(file_name):
     """快速检测同名 .lrc、内嵌歌词、封面；MP3 走文件头 256KB，其余格式由 audio_tags 读取。"""
@@ -561,14 +560,17 @@ async def refresh_list():
     render_editor.refresh()
     ui.notify(f'列表已刷新：{load_summary_text()}', type='info')
 
+def _switch_music_folder(folder):
+    # 剪贴板和选中项都是相对于旧库的路径，切换根目录时必须一起失效。
+    state.update(folder_path=os.path.normpath(folder), current_dir='', clip=None,
+                 mp3_files=[], mp3_folders={}, selected_file=None, checked_files=set(),
+                 media_flags={}, media_signatures={})
+    _ctx_sync_clip()
+
 async def select_folder():
     folder = await run.io_bound(pick_directory, state['folder_path'], '选择音乐文件夹（支持 mp3 / flac / m4a / wav / ogg 等）')
     if folder:
-        state['folder_path'] = folder.replace('/', '\\')
-        state['mp3_files'] = []
-        state['selected_file'] = None
-        state['checked_files'] = set()
-        state['media_flags'] = {}
+        _switch_music_folder(folder)
         await run.io_bound(load_mp3_files)
         ui_refs['path_label'].set_text(state['folder_path'])
         render_list.refresh()
@@ -708,9 +710,12 @@ def build_search_query(file_name):
 # ================= 拖拽排序与自动编号 =================
 async def sync_order():
     """把浏览器里拖拽后的 DOM 顺序同步回 Python 状态。"""
+    folder = state['folder_path']
     names = await ui.run_javascript('''
         Array.from(document.querySelectorAll('.song-list .song-main')).map(el => el.dataset.file)
     ''', timeout=3.0)
+    if folder != state['folder_path']:
+        return False
     vis = visible_files()
     if isinstance(names, list) and len(names) == len(vis) and set(names) == set(vis):
         if len(vis) == len(state['mp3_files']):
@@ -722,6 +727,13 @@ async def sync_order():
         return True
     return False
 
+def _strip_track_number(base):
+    # 只解析主文件名，否则「123.mp3」的扩展名分隔点也会被当作序号的一部分。
+    stem, ext = os.path.splitext(base)
+    title = re.sub(r'^\d+[.\-\s]+', '', stem)
+    return title + ext if title and not title.startswith('.') else ''
+
+
 def build_prefix_moves(files):
     """按当前顺序生成重命名计划：保留子文件夹与扩展名，各目录内分别从 1 编号。"""
     moves = []
@@ -730,155 +742,193 @@ def build_prefix_moves(files):
         d, base = rel_dir_of(old_name), rel_base_of(old_name)
         if not audio_tags.is_library_audio(base):
             continue
-        clean = re.sub(r'^\d+[\.\-\s]+', '', base)
-        if not clean or clean.startswith('.'):
+        clean = _strip_track_number(base)
+        if not clean:
             continue
         n = counters.get(d, 0) + 1
         counters[d] = n
         moves.append((old_name, join_rel(d, f'{n}. {clean}')))
     return moves
 
+def _changed_order_files(before, after):
+    """平铺视图中跨目录拖动时，只给目录内相对顺序变化的歌曲编号。"""
+    def by_folder(files):
+        grouped = {}
+        for name in files:
+            grouped.setdefault(rel_dir_of(name), []).append(name)
+        return grouped
+
+    old_order = by_folder(before)
+    return [name for folder, names in by_folder(after).items()
+            if names != old_order.get(folder) for name in names]
+
+
 async def on_sort_end(e):
-    """拖拽结束：等动画收尾后自动按新顺序重编号，全程不重建列表。"""
+    """拖拽结束后同步当前视图，仅更新受影响目录的编号。"""
+    folder = state['folder_path']
+    current_dir = state['current_dir']
+    before = visible_files()
     await asyncio.sleep(0.35)
-    if not state['auto_renumber']:
-        await sync_order()
+    if folder != state['folder_path'] or current_dir != state['current_dir'] or before != visible_files():
         return
     if not await sync_order():
-        load_mp3_files(keep_current_order=False)
         render_list.refresh()
-        render_editor.refresh()
         ui.notify('排序同步失败，已恢复列表', type='warning')
         return
-    moves = build_prefix_moves(state['mp3_files'])
-    count, failed, final_names = apply_renames(moves)
-    if failed:
-        load_mp3_files(keep_current_order=False)
-        render_list.refresh()
-        render_editor.refresh()
-        ui.notify(f'自动编号有 {len(failed)} 首失败，已恢复列表', type='warning')
+    if not state['auto_renumber'] or folder != state['folder_path'] or current_dir != state['current_dir']:
         return
-    new_names = [final_names.get(f, f) for f in state['mp3_files']]
-    clear_media_flags()
-    state['mp3_files'] = new_names
-    state['checked_files'] = {final_names.get(f, f) for f in state['checked_files']}
-    if state['selected_file'] in final_names:
-        state['selected_file'] = final_names[state['selected_file']]
+    after = visible_files()
+    if set(before) != set(after):
+        return
+    affected = _changed_order_files(before, after)
+    if not affected:
+        return
+    count, failed, final_names = apply_renames(build_prefix_moves(affected))
+    if failed:
+        apply_rename_result(final_names, count, failed, '已自动为 {count} 首歌编号')
+        return
+    refresh_selected = state['selected_file'] in final_names
+    _update_renamed_files(final_names)
+    if refresh_selected:
         render_editor.refresh()
-    # 原地更新歌名文本：保持 DOM 顺序、选中高亮和勾选框，零闪烁
-    vis_new = [final_names.get(f, f) for f in visible_files()]
-    await ui.run_javascript(f'''
-        const items = {json.dumps([[f, rel_base_of(f), rel_dir_of(f)] for f in vis_new], ensure_ascii=False)};
-        document.querySelectorAll('.song-list .song-main').forEach((main, i) => {{
-            const it = items[i];
-            if (!it) return;
-            main.dataset.file = it[0];
-            const fileEl = main.querySelector('.song-file');
-            if (fileEl) fileEl.textContent = it[1];
-            const folderEl = main.querySelector('.song-folder');
-            if (folderEl) {{
-                folderEl.textContent = it[2] ? it[2] + '/' : '';
-                folderEl.style.display = it[2] ? '' : 'none';
-                folderEl.title = it[2] || '';
-            }}
-            const card = main.closest('.song-card');
-            if (card) card.title = it[0];
-        }});
-    ''')
+    # 列表已经按拖拽排好，播放器与卡片各只映射一次，避免互换文件名时又换回去。
     try:
         await ui.run_javascript(
-            f'window.__pb && window.__pb.renamed({json.dumps(final_names, ensure_ascii=False)});', timeout=1.0)
-    except Exception:
-        pass
+            f'window.__pb && window.__pb.renamed({json.dumps(final_names, ensure_ascii=False)}, true);',
+            timeout=1.0)
+    except Exception as ex:
+        log_error(f'更新排序后的歌曲列表失败：{ex}')
+        render_list.refresh()
 
 def _find_lrc(audio_path):
     """找到与音频同名的 .lrc（兼容大写扩展名）。"""
     stem = os.path.splitext(audio_path)[0]
     for ext in ('.lrc', '.LRC'):
-        if os.path.exists(stem + ext):
+        if os.path.isfile(stem + ext):
             return stem + ext
     return ''
 
+def _rename_stem(rel):
+    return os.path.normcase(os.path.splitext(rel)[0])
+
+
+def _rename_groups(moves):
+    """同名音频共用歌词，互换或连续改名的相关文件必须一起成功或回退。"""
+    by_stem = {}
+    for pair in moves:
+        for name in pair:
+            by_stem.setdefault(_rename_stem(name), []).append(pair)
+    for stem in list(by_stem):
+        if stem not in by_stem:
+            continue
+        pending = [stem]
+        group = set()
+        while pending:
+            for pair in by_stem.pop(pending.pop(), ()):
+                if pair not in group:
+                    group.add(pair)
+                    pending.extend(_rename_stem(name) for name in pair)
+        yield group
+
+
+def _rename_no_overwrite(src, dst):
+    if os.path.lexists(dst):
+        raise FileExistsError(f'目标已存在：{dst}')
+    os.rename(src, dst)
+
+
+def _rename_group(folder, group, library_stems):
+    files = {}
+    unpaired = set()
+    moving = {old for old, _ in group}
+    for old, new in sorted(group):
+        if rel_dir_of(old) != rel_dir_of(new) or not _ctx_valid_name(rel_base_of(new)):
+            raise ValueError(f'请使用当前目录中的有效文件名：{new}')
+        src, dst = os.path.join(folder, old), os.path.join(folder, new)
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f'歌曲已移动或删除：{old}')
+        if src in files and files[src] != dst:
+            raise ValueError(f'同一首歌曲有多个目标：{old}')
+        files[src] = dst
+        lyric = _find_lrc(src)
+        target = _find_lrc(dst) or os.path.splitext(dst)[0] + '.lrc'
+        if lyric:
+            if lyric in files and files[lyric] != target:
+                raise ValueError(f'多首歌曲共用歌词，不能拆分：{lyric}')
+            if not library_stems[_rename_stem(old)].issubset(moving):
+                raise ValueError(f'未改名的歌曲仍在使用歌词：{lyric}')
+            if library_stems.get(_rename_stem(new), set()) - moving:
+                raise ValueError(f'歌词会与未改名的歌曲同名：{target}')
+            files[lyric] = target
+        else:
+            # 无外置歌词的歌曲也要检查目标，允许同一组内原歌词随另一首歌移走。
+            unpaired.add(os.path.normcase(target))
+
+    sources = {os.path.normcase(p) for p in files}
+    targets = set()
+    for path in [*files.values(), *unpaired]:
+        key = os.path.normcase(path)
+        if key in targets or (key not in sources and os.path.lexists(path)):
+            raise FileExistsError(f'目标重名：{path}')
+        targets.add(key)
+
+    # 每一次成功移动都记录逆操作。先撤销目标名，再还原原名，互换时也不会覆盖。
+    undo, staged = [], []
+    try:
+        for src, dst in files.items():
+            temp = os.path.join(os.path.dirname(src), TEMP_PREFIX + uuid.uuid4().hex + os.path.splitext(src)[1])
+            _rename_no_overwrite(src, temp)
+            undo.append((temp, src))
+            staged.append((temp, dst))
+        for temp, dst in staged:
+            _rename_no_overwrite(temp, dst)
+            undo.append((dst, temp))
+    except (OSError, ValueError):
+        unrecovered = []
+        for src, dst in reversed(undo):
+            try:
+                _rename_no_overwrite(src, dst)
+            except OSError as ex:
+                log_error(f'改名回退失败，保留原始数据 {src} -> {dst}: {ex}')
+                unrecovered.append(src)
+        if unrecovered:
+            ui.notify(f'部分文件无法还原，请检查 {unrecovered[0]} 和错误日志', type='negative')
+        raise
+
+
 def apply_renames(moves):
-    """两阶段重命名：先统一改到临时名，再改到目标名，避免互相覆盖。
-    同名 .lrc 歌词文件用同样的两阶段流程跟着改（包括互换名字的场景）。
-
-    返回 (成功数, 失败列表, old_name -> 最终文件名 的映射)
-    """
+    """按相互依赖的歌曲分组，同时处理歌词。失败的组不影响其余歌曲。"""
     folder = state['folder_path']
-    moving = {old for old, _ in moves}
-    untouched = {f for f in state['mp3_files'] if f not in moving}
-    planned, failed, used_targets = [], [], set()
-    for old, new in moves:
-        if old == new or old not in state['mp3_files']:
-            continue
-        if new in untouched or new in used_targets:
-            failed.append((old, new))
-            continue
-        used_targets.add(new)
-        planned.append((old, new))
-
-    staged = []
-    for idx, (old, new) in enumerate(planned):
-        # 临时名放在原文件所在目录，保留扩展名；含子文件夹时也保证同目录
-        rel_dir = rel_dir_of(old)
-        ext = os.path.splitext(old)[1]
-        tmp = join_rel(rel_dir, f'{TEMP_PREFIX}{os.getpid()}_{idx}{ext}')
-        old_abs = os.path.join(folder, old)
-        old_lrc = _find_lrc(old_abs)
-        tmp_lrc = ''
+    library = set(state['mp3_files'])
+    library_stems = {}
+    for name in library:
+        library_stems.setdefault(_rename_stem(name), set()).add(name)
+    planned = [(old, new) for old, new in moves if old != new and old in library]
+    failed, final_names = [], {}
+    for group in _rename_groups(planned):
         try:
-            os.rename(old_abs, os.path.join(folder, tmp))
-        except OSError:
-            failed.append((old, new))
-            continue
-        if old_lrc:
-            cand = os.path.join(os.path.dirname(old_abs), f'{TEMP_PREFIX}{os.getpid()}_{idx}_lrc.lrc')
-            try:
-                os.rename(old_lrc, cand)
-                tmp_lrc = cand
-            except OSError:
-                tmp_lrc = ''
-        staged.append((tmp, old, new, tmp_lrc))
+            _rename_group(folder, group, library_stems)
+        except (OSError, ValueError) as ex:
+            log_error(f'无法重命名 {group}: {ex}')
+            failed.extend(sorted(group))
+        else:
+            final_names.update(group)
+    return len(final_names), failed, final_names
 
-    succeeded, final_names = 0, {}
-    for tmp, old, new, tmp_lrc in staged:
-        tmp_abs = os.path.join(folder, tmp)
-        new_abs = os.path.join(folder, new)
-        try:
-            os.rename(tmp_abs, new_abs)
-            succeeded += 1
-            final_names[old] = new
-            # 同步把歌词改到新名字（目标位置如果已有别的歌词则不覆盖）
-            if tmp_lrc:
-                new_lrc = os.path.splitext(new_abs)[0] + '.lrc'
-                if not os.path.exists(new_lrc):
-                    try:
-                        os.rename(tmp_lrc, new_lrc)
-                    except OSError:
-                        pass
-                elif os.path.exists(tmp_lrc):
-                    try:
-                        os.remove(tmp_lrc)
-                    except OSError:
-                        pass
-        except OSError:
-            try:
-                os.rename(tmp_abs, os.path.join(folder, old))
-                final_names[old] = old
-                if tmp_lrc:
-                    os.rename(tmp_lrc, os.path.splitext(os.path.join(folder, old))[0] + '.lrc')
-            except OSError:
-                final_names[old] = tmp
-            failed.append((old, new))
-    return succeeded, failed, final_names
-
-def apply_rename_result(final_names, count, failed, action):
+def _update_renamed_files(final_names):
     state['checked_files'] = {final_names.get(f, f) for f in state['checked_files']}
     if state['selected_file'] in final_names:
         state['selected_file'] = final_names[state['selected_file']]
     state['mp3_files'] = [final_names.get(f, f) for f in state['mp3_files']]
-    clear_media_flags()
+    for key in ('media_flags', 'media_signatures'):
+        state[key] = {final_names.get(f, f): v for f, v in state[key].items()}
+    clip = state['clip']
+    if clip:
+        clip['paths'] = [final_names.get(f, f) for f in clip['paths']]
+    update_library_scan()
+
+def apply_rename_result(final_names, count, failed, action):
+    _update_renamed_files(final_names)
     load_mp3_files(keep_current_order=True)
     render_list.refresh()
     render_editor.refresh()
@@ -889,12 +939,13 @@ def apply_rename_result(final_names, count, failed, action):
         pass
     msg = action.format(count=count)
     if failed:
-        msg += f'，{len(failed)} 首失败（目标重名或文件被占用）'
+        msg += f'，{len(failed)} 首失败（请检查音频或歌词重名、占用及错误日志）'
     ui.notify(msg, type='positive' if not failed else 'warning')
 
 async def add_prefix():
+    folder = state['folder_path']
     synced = await sync_order()
-    if not state['mp3_files']:
+    if folder != state['folder_path'] or not state['mp3_files']:
         return
     if not synced:
         ui.notify('未能读取当前界面顺序，已沿用上次同步的顺序', type='warning')
@@ -909,8 +960,8 @@ def clear_prefix():
         d, base = rel_dir_of(old_name), rel_base_of(old_name)
         if not audio_tags.is_library_audio(base):
             continue
-        clean_name = re.sub(r'^\d+[\.\-\s]+', '', base)
-        if not clean_name or clean_name.startswith('.'):
+        clean_name = _strip_track_number(base)
+        if not clean_name or clean_name == base:
             continue
         moves.append((old_name, join_rel(d, clean_name)))
     count, failed, final_names = apply_renames(moves)
@@ -1004,7 +1055,7 @@ async def save_single_tags(title, artist, album, genre):
         return
     def work():
         audio_tags.write_tags(file_path, title=title, artist=artist, album=album, genre=genre)
-        clear_media_flags(os.path.basename(file_path))
+        clear_media_flags(rel_of_abs(file_path))
     try:
         await run.io_bound(work)
         ui.notify('标签已保存', type='positive')
@@ -2783,15 +2834,15 @@ ui.add_body_html(r'''
     if (i < 0) { playFile(q[0]); return; }
     playFile(q[(i + step + q.length) % q.length]);
   }
-  function renamed(map) {
+  function renamed(map, updateList = false) {
     if (!map) return;
-    // 就地同步列表里的文件名，避免服务端刷新到达前队列仍是旧名导致正在播放的曲目丢失
-    document.querySelectorAll('.song-list .song-card').forEach(el => {
+    // 仅拖拽排序保留原列表；服务端已重建的卡片不能再应用一次改名映射。
+    if (updateList) document.querySelectorAll('.song-list .song-card').forEach(el => {
       const m = el.querySelector('.song-main'); if (!m) return;
       const cur = m.dataset.file;
       if (cur && map[cur]) {
         const nf = map[cur];
-        m.dataset.file = nf; el.title = nf;
+        m.dataset.file = nf; m.title = nf; el.title = nf;
         const fe = el.querySelector('.song-file'); if (fe) fe.textContent = baseName(nf);
       }
     });
@@ -3060,7 +3111,8 @@ async def _ctx_paste(target_rel):
     if not c or not c['paths']:
         ui.notify('剪贴板是空的', type='info')
         return
-    target_dir = _ctx_abs(target_rel)
+    folder = state['folder_path']
+    target_dir = os.path.join(folder, target_rel)
     if not os.path.isdir(target_dir):
         ui.notify('目标文件夹不存在', type='warning')
         return
@@ -3070,7 +3122,7 @@ async def _ctx_paste(target_rel):
         ok = 0
         skipped = []
         for rel in c['paths']:
-            src = _ctx_abs(rel)
+            src = os.path.join(folder, rel)
             name = os.path.basename(rel)
             if not os.path.exists(src):
                 skipped.append(name)
@@ -3095,7 +3147,7 @@ async def _ctx_paste(target_rel):
         return ok, skipped
 
     ok, skipped = await run.io_bound(work)
-    if op == 'cut':
+    if op == 'cut' and state['clip'] is c:
         state['clip'] = None
         _ctx_sync_clip()
     await run.io_bound(load_mp3_files)
@@ -3177,16 +3229,24 @@ def _ctx_rename_dialog(kind, rel):
             if new_rel == rel:
                 dlg.close()
                 return
+            if old_abs != _ctx_abs(rel):
+                ui.notify('音乐库已切换，请重新选择要改名的文件', type='warning')
+                dlg.close()
+                return
+            if kind == 'song':
+                count, failed, final_names = apply_renames([(rel, new_rel)])
+                if not count:
+                    ui.notify('重命名失败，请检查音频或歌词重名、占用及错误日志', type='warning')
+                    return
+                dlg.close()
+                apply_rename_result(final_names, count, failed, '已重命名')
+                return
             new_abs = _ctx_abs(new_rel)
             if os.path.exists(new_abs):
                 ui.notify('已存在同名文件或文件夹', type='warning')
                 return
             try:
                 os.rename(old_abs, new_abs)
-                if kind == 'song':
-                    old_lrc = os.path.splitext(old_abs)[0] + '.lrc'
-                    if os.path.exists(old_lrc):
-                        os.rename(old_lrc, os.path.splitext(new_abs)[0] + '.lrc')
             except OSError as ex:
                 ui.notify(f'重命名失败：{ex}', type='negative')
                 return
@@ -3558,37 +3618,49 @@ def pick_directory(initial, title):
 
 def migrate_config_dir(new_dir):
     global CONFIG_FILE, CONFIG_DIR
+    new_dir = os.path.abspath(new_dir)
+    new_file = os.path.join(new_dir, 'layout.json')
+    old_file = CONFIG_FILE
+    created = False
     try:
         os.makedirs(new_dir, exist_ok=True)
-        old_file = CONFIG_FILE
-        CONFIG_DIR = new_dir
-        CONFIG_FILE = os.path.join(new_dir, 'layout.json')
-        state['config_dir'] = new_dir
-        save_layout()
-        if old_file != CONFIG_FILE and os.path.isfile(old_file):
-            try:
-                os.remove(old_file)
-            except OSError:
-                pass
-        if os.path.normcase(os.path.abspath(new_dir)) == os.path.normcase(os.path.abspath(APP_DIR)):
+        if os.path.isdir(CONFIG_DIR) and os.path.samefile(new_dir, CONFIG_DIR):
+            return save_layout()
+        if os.path.lexists(new_file):
+            raise FileExistsError(f'目标已存在 {new_file}，请选择其他目录以免覆盖')
+        _write_layout(new_file, new_dir)
+        created = True
+        if os.path.samefile(new_dir, APP_DIR):
             try:
                 os.remove(CONFIG_POINTER)
-            except OSError:
+            except FileNotFoundError:
                 pass
         else:
-            with open(CONFIG_POINTER, 'w', encoding='utf-8') as f:
-                f.write(new_dir)
-        return True
-    except Exception as ex:
+            _atomic_write_text(CONFIG_POINTER, new_dir)
+    except (OSError, TypeError, ValueError) as ex:
+        if created:
+            try:
+                os.remove(new_file)
+            except OSError as cleanup_error:
+                log_error(f'清理未生效的配置失败 {new_file}: {cleanup_error}')
         ui.notify(f'更改配置位置失败: {ex}', type='negative')
         return False
 
+    # 只有新文件和启动位置都已写入，才能切换运行状态、清理旧文件。
+    CONFIG_DIR, CONFIG_FILE = new_dir, new_file
+    state['config_dir'] = new_dir
+    try:
+        os.remove(old_file)
+    except FileNotFoundError:
+        pass
+    except OSError as ex:
+        log_error(f'配置已迁移，旧文件未能清理 {old_file}: {ex}')
+        ui.notify(f'配置已迁移，旧文件仍保留在 {old_file}', type='warning')
+    return True
+
 def set_default_music_dir(folder):
     state['default_music_dir'] = folder
-    state['folder_path'] = folder
-    state['selected_file'] = None
-    state['checked_files'] = set()
-    state['media_flags'] = {}
+    _switch_music_folder(folder)
     save_layout()
     load_mp3_files()
     if ui_refs.get('path_label') is not None:
@@ -3764,7 +3836,7 @@ def _build_about_panel():
 
     ui.label('版本信息').classes('settings-section-title')
     for label, val in (
-            ('应用版本', f'{APP_VERSION}（外置 .py 模块，开发期热更新）'),
+            ('应用版本', APP_VERSION),
             ('运行环境', f'Python {sys.version.split()[0]} · NiceGUI {ng_ver}'),
             ('转码内核', f'{ff_path}{ff_size}' if ff_path else '未找到 ffmpeg.exe'),
             ('WebView2 运行时', f'已安装 {wv_ver}' if wv_ok else '未检测到（可能影响页面显示，建议安装 Microsoft Edge WebView2 Runtime）'),
@@ -4067,7 +4139,6 @@ def on_files_added(out_dir):
         return
     try:
         load_mp3_files(keep_current_order=True)
-        clear_media_flags()
         render_list.refresh()
         render_editor.refresh()
     except Exception:
